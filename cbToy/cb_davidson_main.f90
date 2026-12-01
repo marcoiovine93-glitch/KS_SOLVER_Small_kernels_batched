@@ -1,0 +1,276 @@
+program cb_davidson_main
+
+! global variables
+   use nvtx
+   USE cb_module   ! It is important to observe that also dfft is defined in the module cb_module 
+   use cegterg_mod ! We introduced the cegterg subroutines in the module cegterg_mod -> this is necessary to set the arrays for the batched 
+                   ! kernel calls as allocatable inside the subroutines in order to manage their allocation/deallocation
+#if defined(__MPI)
+   use mp_global,            ONLY : mp_startup, mp_global_end
+   use mp_world,             ONLY : world_comm
+   use mp_bands,             ONLY : intra_bgrp_comm, inter_bgrp_comm
+#endif
+   use mytime,               only: t0cpu, clock_label, nclock, clock_thread, clock_cuda_stream, clock_locker, &
+                                   fftw_locker, cegterg_locker            
+   use omp_lib,               only: omp_get_thread_num, omp_set_lock, omp_unset_lock, omp_init_lock
+#if defined(__CUDA)
+   use openacc,               only: acc_get_cuda_stream, c_devptr, acc_deviceptr
+   use laxlib_cusolver_handles, ONLY : initialize_cusolver_handles, initialize_laxlib_cuda_stream, &
+                                       initialize_cublas_handles, finalize_cublas_handles, cublas_handle
+   use fft_scalar_cuFFT ! We can import the specific subroutine because it is defined as public in the .cuFFT module
+                        ! and in the interface fft_scalar
+#endif
+   !!use nvpl_lapack,         only: nvpl_lapack_set_num_threads
+   implicit none
+   !
+   !include 'laxlib.fh'
+   !
+! local variables (used in the call to cegterg )
+   logical, parameter :: gamma_only = .false. ! general k-point version
+   complex(DP), allocatable :: evc(:,:), evc_batched(:,:,:) 
+   real(dp), allocatable :: eig(:), eig_batched(:,:) 
+   integer, parameter :: npol=1
+   integer :: dummy
+   integer :: notcnv, dav_iter, nhpsi
+   integer, allocatable :: notcnv_batched(:), dav_iter_batched(:), nhpsi_batched(:)
+   logical :: overlap = .false. , lrot =.false.
+! additional local variables
+   real(dp) :: ref=0.d0
+   integer :: i_batch, ik, n_k, i_f
+   ! shared, batch-wide work arrays used by cegterg to solve the very first
+   ! reduced-Hamiltonian diagonalization of the whole batch with a single
+   ! batched cuSOLVER call
+   COMPLEX(DP), ALLOCATABLE :: hc_c(:,:,:), sc_c(:,:,:), vc_c(:,:,:)
+   REAL(DP), ALLOCATABLE :: ew_c(:,:)
+   !COMPLEX(DP), ALLOCATABLE :: evc_c(:,:,:)
+   LOGICAL, ALLOCATABLE :: done_comp(:)
+   LOGICAL, ALLOCATABLE :: final_check_arr(:)
+   COMPLEX(DP), ALLOCATABLE :: hc_comp_itr(:,:,:), sc_comp_itr(:,:,:), vc_comp_itr(:,:,:)
+   REAL(DP), ALLOCATABLE :: ew_comp_itr(:,:)
+   INTEGER, ALLOCATABLE :: nbase_comp(:)
+   INTEGER :: nbase_max
+   ! Arrays for batched FFT:
+   COMPLEX(DP), ALLOCATABLE :: psi_fft_comp(:,:,:), hpsi_fft_comp(:,:,:)
+   INTEGER, ALLOCATABLE :: npw_comp(:)
+   INTEGER, ALLOCATABLE :: nb1_comp(:)
+   INTEGER, ALLOCATABLE :: slot2batch(:) ! Variable declared to take into account, in the FFT inside the iter. part, the correct igk and ekin for each k
+   INTEGER, ALLOCATABLE :: kdim_comp(:)
+   INTEGER, ALLOCATABLE :: notcnv_comp(:) !Array declared for Zgemm batched kernel call inside iterative part
+   INTEGER, ALLOCATABLE :: my_n_comp(:) !Array declared for Zgemm batched kernel call inside iterative part
+   INTEGER :: npwx_npol
+   INTEGER :: if1, if2, if3 !! Indices declared to manage the do loops for the initialization of igk_batched and evc_batched
+   INTEGER :: ind_p !Index_pointer for the cuFFT kernels
+   REAL(DP), ALLOCATABLE :: eig_new_comp(:,:), ew_old_comp(:,:)
+   INTEGER, ALLOCATABLE :: conv_comp(:,:)
+   INTEGER :: i_b   ! columns per batched FFT call (loop variable for the plan initialization)
+   TYPE(c_devptr), ALLOCATABLE :: ptr_hc(:), ptr_vc(:), ptr_sc(:), ptr_psi(:), ptr_hpsi(:), ptr_spsi(:), ptr_psi_result(:), &
+                                  ptr_hpsi_nb1(:), ptr_evc(:)
+
+#if defined(__MPI)
+! local paralelization variables
+   integer :: ndiag     ! input value of processors in the diagonalization group
+   logical :: do_distr_diag_in_band_group = .false. ! whether or not the parallel diagonalization is performed inside the
+                                                    ! band group or at the parallelization level above.
+#endif
+!------------------------------------------------------------------------
+   external my_h_psi_batched, cb_h_psi, cb_s_psi_batched, cb_g_psi_batched, my_h_psi_batched_iter, cb_g_psi_batched_iter !!We add my_h_psi_batched for the fft in the iterat.
+   external cb_s_psi, cb_g_psi
+!  subroutine cb_h_psi(npwx,npw,nvec,psi,hpsi)  computes H*psi
+!  subroutine cb_s_psi(npwx,npw,nvec,psi,spsi)  computes S*psi (if needed)
+!  subroutine cb_g_psi(npwx,npw,nvec,psi,eig)   computes G*psi -> psi
+
+#if defined(__MPI)
+! this call creates the parallel communicators in the MAIN code 
+  call mp_startup ( ndiag, diag_in_band_group = do_distr_diag_in_band_group )   
+!--- THIS PART IS RELEVANT FOR THE PARALLEL USE OF THE ROUTINE IN KS_Solvers/Davidson -------------------------!
+! this set the mpi communicators used internally by the routines in the Davidson library
+! it passes 1) the top parent level communicator (could be different from world_comm)
+!           2) the sub-communicator of the band group 
+!           3) the communicator used across band groups
+!           4) whether the distributed diagonalization is performed inside the band group or at the top level
+ call set_mpi_comm_4_solvers( world_comm, intra_bgrp_comm, inter_bgrp_comm )
+
+!--------------------------------------------------------------------------------------------------------------!
+#endif
+
+   ! 
+
+   call input(gamma_only)
+   print *, 'Running cb_davidson_main with the following parameters:'
+   call initialize_cusolver_handles(nk_batches)
+   call initialize_cublas_handles(nk_batches)
+   print *, 'nk_batches = ', nk_batches
+   ! one host thread and one OpenACC queue (index 1) drive all the k-points of a group
+   call init_clocks(.true.)
+   call omp_init_lock(cegterg_locker) 
+   call omp_init_lock(fftw_locker) 
+#if defined(__CUDA)
+   clock_thread = 1
+   clock_cuda_stream = acc_get_cuda_stream(clock_thread)
+   call initialize_laxlib_cuda_stream(clock_cuda_stream, clock_thread)
+   print '("Initialized default stream ",2I5,I24)', omp_get_thread_num(), clock_thread, clock_cuda_stream
+#endif
+
+   allocate(npw_batched(nk_batches)) 
+   allocate(notcnv_batched(nk_batches), dav_iter_batched(nk_batches), nhpsi_batched(nk_batches))
+   
+   call ggen(gamma_only)
+   call set_cb_potential
+   
+!   print *, "Vloc values: ", vloc(1), vloc(2)
+
+   if (use_overlap) write(*,*) '** TEST:  CB hamiltonian modified so as to need an overlap matrix **'
+   overlap = use_overlap
+   
+   npwx_npol = npwx*npol
+
+
+   !! Columns (band x k-point pairs) of one batched FFT block in H*psi: a power of two, either given in the input
+   !! (fft_cols_max) or the largest one that keeps the FFT work array below a memory budget (1 GiB).
+   if (fft_cols_max > 0) then
+      fft_cols_eff = min(fft_cols_max, nbnd*nk_batches)
+   else
+      fft_cols_eff = nbnd*nk_batches
+      do while ( fft_cols_eff > 1 .and. 16_8*dfft%nnr*fft_cols_eff > 2_8**30 )
+         fft_cols_eff = fft_cols_eff / 2
+      end do
+   end if
+   i_f = 1                                   ! round down to a power of two
+   do while ( 2*i_f <= fft_cols_eff )
+      i_f = 2*i_f
+   end do
+   fft_cols_eff = i_f
+   print *, 'fft_cols (columns per batched FFT block) = ', fft_cols_eff
+
+   !!3D FFT plans initialization:
+   !! one plan for every power of two <= fft_cols_eff (the H*psi blocks are split in power-of-two pieces),
+#if defined(__CUDA)
+   dim_fft = dfft%nnr !We populate the module variables
+   i_b = 1
+   do while ( i_b <= fft_cols_eff )
+      call init_plan_cfft3d_gpu(dfft%nr1, dfft%nr2, dfft%nr3, &
+                                dfft%nr1x,dfft%nr2x,dfft%nr3x, i_b, ind_p)
+      i_b = 2*i_b
+   end do
+#endif
+
+   !
+   allocate( evc_batched(npwx,nbnd,nk_batches), eig_batched(nbnd,nk_batches) )
+   allocate( fft_array_batched(dfft%nnr, fft_cols_eff), aux_batched(dfft%nnr, nk_batches) )
+   allocate (evc(npwx, nbnd), eig(nbnd))
+   !$acc enter data create(evc_batched, eig_batched, fft_array_batched, aux_batched)
+   !$acc enter data copyin(btype)
+
+
+   do ik =1,nks, nk_batches
+     ! actual number of k-points in this batch: may be less than nk_batches
+     ! for the last, partial batch when nk_batches does not divide nks; the
+     ! OMP team below is sized to match, since the batched diagonalization
+     ! inside cegterg needs every thread of the team to be an active
+     ! participant in its "!$omp barrier"/"!$omp single" synchronization
+     n_k = min(nk_batches, nks - ik +1)
+     
+     done_comp = .FALSE.
+     
+     !!!! We initialize the igk_batches and the evc_batches before the loops created for the cegterg call so we can implement the batched cuFFT call
+     do i_batch = 1, n_k
+        clock_thread = i_batch
+        current_k = ik + i_batch - 1
+        call init_k(current_k,i_batch)
+        !!$acc update device(igk_batched(:,i_batch)) async(clock_thread)
+        call init_random_wfcs(npw_batched(i_batch), npwx, nbnd, evc_batched(1,1,i_batch),i_batch)
+        !!$acc update device(evc_batched(:,:,i_batch)) async(clock_thread)
+     end do
+     !
+     !$acc update device(igk_batched)
+     !$acc update device(evc_batched)
+
+     call start_clock('davidson')
+     
+     ! all the k-points of the group are solved by one call (single host thread, single queue)
+     clock_thread = 1
+     !$acc host_data use_device(eig_batched)
+     call cegterg( my_h_psi_batched, cb_s_psi_batched, overlap, cb_g_psi_batched, my_h_psi_batched_iter, cb_g_psi_batched_iter, &
+                   npw_batched, npwx, nbnd, nbndx, npol, evc_batched, ethr, eig_batched, btype, notcnv_batched, lrot, &
+                   dav_iter_batched, nhpsi_batched, n_k )
+     !$acc end host_data
+     
+     call stop_clock('davidson') 
+     ! !$omp barrier   !Remove
+     !$acc wait  
+     !$acc update self(eig_batched) 
+     
+     !!$acc exit data delete(hc_comp_itr, sc_comp_itr, vc_comp_itr, ew_comp_itr) 
+     !deallocate(hc_comp_itr, sc_comp_itr, vc_comp_itr, ew_comp_itr)
+
+     ! Second loop: Process batches sequentially
+     do i_batch =1, min(nk_batches, nks - ik +1 )  
+        print '("Second loop, batch ",I5)', i_batch 
+        current_k = ik + i_batch -1   
+        
+!--- THIS IS THE RELEVANT CALL TO THE ROUTINE IN KS_Solvers/Davidson ------------------------------------------!
+!--------------------------------------------------------------------------------------------------------------!
+
+        
+        
+        if (energy_shift .and. current_k==1) ref=eig_batched(4*ncell**3,i_batch)
+     
+        call write_bands(eig_batched(1,i_batch),ref)
+        write (stdout,*) 'batch', i_batch, 'dav_iter, nhpsi, notcnv, ethr ', &
+                         dav_iter_batched(i_batch), nhpsi_batched(i_batch), notcnv_batched(i_batch), ethr !Fixed
+     end do 
+     
+     ! We comment the following lines and do the deallocation after the do loop to prevent the code from deallocating a not allocated
+     ! array and to prevent deallocation errors blocking the execution of the next batches:
+     !!$acc exit data delete(ptr_hc, ptr_vc, ptr_sc, ptr_psi, ptr_hpsi, ptr_spsi, ptr_psi_result)
+     !deallocate(ptr_hc, ptr_vc, ptr_sc, ptr_psi, ptr_hpsi, ptr_spsi, ptr_psi_result)
+   end do
+   
+   !$acc exit data delete(evc, eig, fft_array_batched, aux_batched)
+   !!$acc exit data delete(psi_comp, hpsi_comp, spsi_comp)
+   !$acc exit data delete(dfft, dfft%nl, dfft%nnr, igk, vloc)
+   deallocate( eig )
+   deallocate( evc )
+   deallocate( evc_batched, eig_batched )
+   deallocate( fft_array_batched, aux_batched )
+   deallocate( notcnv_batched, dav_iter_batched, nhpsi_batched )
+   
+   !! We move the deallocation of the _itr arrays at the end of the program
+   
+
+   call finalize_cublas_handles()
+
+   call print_clock('davidson')
+
+   call print_clock( 'cegterg' )
+   call print_clock( 'cegterg:init' )
+   call print_clock( 'cegterg:diag' )
+   call print_clock( 'cegterg:update' )
+   call print_clock( 'cegterg:overlap' )
+   call print_clock( 'cegterg:last' )
+   
+   call print_clock( 'arrays of h pointer assignment')
+   call print_clock( 'arrays of s pointer assignment')
+   call print_clock( 'arrays of final pointer assignment')
+   call print_clock( 'Cholesky:')
+   call print_clock( '1st Ztrsm:')
+   call print_clock( '2nd Ztrsm:')
+   call print_clock( 'XsyevBatched:')
+   call print_clock( 'final Ztrsm:')
+   call print_clock( 'Zgemm strided init 1')
+   call print_clock( 'Zgemm strided init 2')
+
+   call print_clock('h_psi')
+   call print_clock('s_psi')
+   call print_clock('g_psi')
+! 
+  write (6,*)
+  write (6,*) ' general FFT  routines'
+  call print_clock('fftw')
+  call print_clock('ffts')
+
+#if defined(__MPI)
+   call mp_global_end( )
+#endif
+
+   end program cb_davidson_main
