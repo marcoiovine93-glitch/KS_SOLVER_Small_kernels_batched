@@ -27,6 +27,12 @@ The number of eigenvalues for the reduced matrix in the iterative method is set 
 
 
 
+### CUDA version APIs
+The NVIDIA API used for the diagonalization of the reduced matrices (cuSolverDnXsyevBatched) is available for a CUDA version from the 12.6. This means that if the hardware is provided with drivers with an older CUDA version, another API must be used (cuSolverZheevj). 
+
+
+
+
 ### Branches
 
 The branches were created for certain milestones in the development:
